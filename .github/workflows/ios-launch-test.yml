@@ -1,0 +1,268 @@
+name: iOS - launch test on iOS 27 (iPhone and iPad, nothing is uploaded)
+
+# What this does
+#   1. Builds GridWave for the iPhone simulator the same way the TestFlight build is made (Xcode 26, same plugins).
+#   2. Starts that app on an iOS 27 iPhone simulator and an iOS 27 iPad simulator (the kind of devices App Review uses),
+#      three times each. Every time it waits 30 seconds, then goes to the Settings app and comes back.
+#   3. Fails if the app stops running or leaves a crash report. Screenshots, the app's output and any crash report are
+#      saved under "Artifacts" at the bottom of the run page (open the run, scroll down).
+# No signing keys and no App Store Connect are used, nothing leaves GitHub, and it is free for a public repo.
+# The ad system is started right after launch here on purpose (Google TEST ads only), to try the ad code at the worst moment.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the app for the simulator
+    runs-on: macos-26
+    timeout-minutes: 40
+
+    env:
+      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+      ADMOB_DEFER: 'false'
+      ADS_MODE: ${{ vars.ADS_MODE }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check settings
+        run: |
+          [ -n "$BUNDLE_ID" ] || { echo "::error::The BUNDLE_ID variable is missing"; exit 1; }
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare web assets and native iOS project
+        run: bash scripts/prepare.sh
+
+      - name: Build for the iOS simulator
+        run: |
+          set -euo pipefail
+
+          xcodebuild build \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            MARKETING_VERSION=1.0 CURRENT_PROJECT_VERSION=1 \
+            | tee "$RUNNER_TEMP/simulator-build.log" | tail -n 40
+
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphonesimulator/App.app"
+          test -d "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$RUNNER_TEMP/App-simulator.zip"
+          ls -la "$RUNNER_TEMP/App-simulator.zip"
+
+      - name: Keep the simulator build
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-simulator
+          path: ${{ runner.temp }}/App-simulator.zip
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Keep the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-build-log
+          path: ${{ runner.temp }}/simulator-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  launch:
+    name: Start on iOS 27 ${{ matrix.device }}
+    needs: build
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [iPhone, iPad]
+
+    env:
+      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+      DEVICE_KIND: ${{ matrix.device }}
+
+    steps:
+      - name: Download the simulator build
+        uses: actions/download-artifact@v4
+        with:
+          name: app-simulator
+          path: ${{ runner.temp }}/in
+
+      - name: Show this machine and its simulators
+        run: |
+          xcodebuild -version
+          sw_vers
+          xcrun simctl list runtimes
+
+      # Pick the newest iOS runtime on this machine and a device like the ones App Review uses
+      - name: Start a simulator
+        id: sim
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/pick.py" <<'PY'
+          import json, os, re, subprocess, sys
+
+          kind = os.environ["DEVICE_KIND"]          # iPhone or iPad
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+
+          cands = []
+          for runtime, devices in data["devices"].items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              version = (int(m.group(1)), int(m.group(2)))
+              for d in devices:
+                  if d.get("isAvailable", True) and d["name"].startswith(kind):
+                      cands.append((version, d["name"], d["udid"]))
+          if not cands:
+              sys.exit("No %s simulator found. Runtimes: %s" % (kind, ", ".join(data["devices"].keys())))
+
+          newest = max(c[0] for c in cands)
+          pool = [c for c in cands if c[0] == newest]
+          prefer = {
+              "iPhone": ["iPhone 17 Pro Max", "iPhone 17 Pro", "iPhone 17"],
+              "iPad": ["iPad Air 11-inch (M3)", "iPad Air 11-inch", "iPad Air"],
+          }[kind]
+
+          choice = None
+          for name in prefer:                       # exact names first
+              choice = next((c for c in pool if c[1] == name), None)
+              if choice:
+                  break
+          if not choice:
+              for name in prefer:                   # then names that start the same way
+                  choice = next((c for c in pool if c[1].startswith(name)), None)
+                  if choice:
+                      break
+          if not choice:
+              choice = pool[0]
+
+          print("Using %s on iOS %d.%d (%s)" % (choice[1], choice[0][0], choice[0][1], choice[2]))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("udid=%s\nname=%s\nios=%d.%d\n" % (choice[2], choice[1], choice[0][0], choice[0][1]))
+          PY
+
+          python3 "$RUNNER_TEMP/pick.py"
+
+      - name: Boot the simulator
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Install the app and start it three times
+        env:
+          UDID: ${{ steps.sim.outputs.udid }}
+          DEVICE_NAME: ${{ steps.sim.outputs.name }}
+          IOS_VERSION: ${{ steps.sim.outputs.ios }}
+        run: |
+          set +e
+          OUT="$RUNNER_TEMP/results"
+          mkdir -p "$OUT/crash-reports"
+
+          unzip -q "$RUNNER_TEMP/in/App-simulator.zip" -d "$RUNNER_TEMP/app"
+          APP="$RUNNER_TEMP/app/App.app"
+          if [ ! -d "$APP" ]; then echo "::error::The simulator build is missing"; exit 1; fi
+          xcrun simctl install "$UDID" "$APP" || { echo "::error::Could not install the app on the simulator"; exit 1; }
+
+          STAMP="$RUNNER_TEMP/launch-stamp"
+          touch "$STAMP"
+          sleep 1
+          FAIL=0
+
+          # Is the app process running? Two independent checks, either one is enough.
+          alive() {
+            pgrep -f "CoreSimulator/Devices/${UDID}/data/Containers/Bundle/Application/.*/App\.app/App" > /dev/null && return 0
+            xcrun simctl spawn "$UDID" launchctl list 2>/dev/null \
+              | awk -v id="UIKitApplication:${BUNDLE_ID}" 'index($3, id) == 1 && $1 ~ /^[0-9]+$/ { found = 1 } END { exit found ? 0 : 1 }'
+          }
+
+          for i in 1 2 3; do
+            echo "::group::Start $i of 3"
+
+            xcrun simctl launch --terminate-running-process \
+              --stdout="$OUT/stdout-$i.log" --stderr="$OUT/stderr-$i.log" \
+              "$UDID" "$BUNDLE_ID"
+            sleep 30
+            if alive; then
+              echo "start $i: still running 30 seconds after it was started"
+            else
+              echo "::error::start $i: the app is NOT running 30 seconds after it was started"
+              FAIL=1
+            fi
+            xcrun simctl io "$UDID" screenshot "$OUT/start-$i.png" || true
+
+            # go to another app, then come back to GridWave
+            xcrun simctl launch "$UDID" com.apple.Preferences > /dev/null 2>&1
+            sleep 5
+            xcrun simctl launch "$UDID" "$BUNDLE_ID" > /dev/null 2>&1
+            sleep 8
+            if alive; then
+              echo "start $i: still running after going to the background and back"
+            else
+              echo "::error::start $i: the app is NOT running after going to the background and back"
+              FAIL=1
+            fi
+            xcrun simctl io "$UDID" screenshot "$OUT/back-$i.png" || true
+
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1
+            sleep 3
+            echo "::endgroup::"
+          done
+
+          # Crash reports written on this machine while the test ran
+          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 \( -name 'App-*.ips' -o -name 'App_*.crash' \) -newer "$STAMP" \
+            -exec cp {} "$OUT/crash-reports/" \; 2>/dev/null
+          if ls "$OUT"/crash-reports/* > /dev/null 2>&1; then
+            echo "::error::The app left a crash report. It is saved in the artifact for this run."
+            FAIL=1
+          fi
+
+          # The system log of the app, for the record
+          xcrun simctl spawn "$UDID" log show --last 30m --style compact --predicate 'process == "App"' > "$OUT/app-log.txt" 2>&1
+
+          {
+            echo "### $DEVICE_NAME on iOS $IOS_VERSION"
+            if [ "$FAIL" = "0" ]; then
+              echo "The app stayed running through 3 starts and 3 trips to the background, and left no crash report."
+            else
+              echo "**Problem found.** Open the artifact for this run: crash report, screenshots and the app's output are inside."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$FAIL"
+
+      - name: Keep screenshots, app output and crash reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-results-${{ matrix.device }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 14

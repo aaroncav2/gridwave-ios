@@ -19,6 +19,8 @@ jobs:
       ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
       ADMOB_BANNER_ID: ${{ vars.ADMOB_BANNER_ID }}
       ADMOB_INTERSTITIAL_ID: ${{ vars.ADMOB_INTERSTITIAL_ID }}
+      ADMOB_DEFER: ${{ vars.ADMOB_DEFER }}
+      ADS_MODE: ${{ vars.ADS_MODE }}
       APP_VERSION: ${{ vars.APP_VERSION || '1.0.0' }}
 
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -57,6 +59,7 @@ jobs:
       - name: Check Xcode version
         run: |
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install dependencies
         run: npm ci
@@ -240,6 +243,20 @@ jobs:
             MARKETING_VERSION="$APP_VERSION" \
             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             | tee "$RUNNER_TEMP/archive.log" | tail -n 50
+
+      # Keep a record of what went into this build (Xcode, iOS SDK, device family, scene setup, ad id) so a later
+      # problem can be traced to the exact build. Nothing here can fail the build.
+      - name: Record what was built
+        run: |
+          APP="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          echo "Xcode used:"; xcodebuild -version || true
+          echo "--- Info.plist of the built app:"
+          plutil -p "$APP/Info.plist" | grep -E 'CFBundleIdentifier|CFBundleShortVersionString|"CFBundleVersion"|MinimumOSVersion|UIDeviceFamily|DTXcode|DTSDKName|DTPlatformVersion|GADApplicationIdentifier|UIApplicationSceneManifest|UISceneDelegateClassName' || true
+          echo "--- Capacitor + ad plugin versions:"
+          npm ls --depth=0 2>/dev/null | grep -E 'capacitor' || true
+          echo "--- frameworks inside the app:"
+          ls "$APP/Frameworks" 2>/dev/null || echo "(none embedded)"
+          exit 0
 
       # Export and upload to TestFlight
       - name: Export and upload to TestFlight
