@@ -1,11 +1,17 @@
 /* GridWave - native iOS glue: status bar colour, a bottom ad banner plus an occasional full-screen ad at natural breaks.
-   Does nothing in a normal browser. The three quoted IDs below are filled in by the GitHub Actions
+   Does nothing in a normal browser. The quoted values below are filled in by the GitHub Actions
    build (scripts/prepare.sh) from your repo Variables. With no banner ID set, Google's TEST ads are
-   used (safe to tap). Never tap your own live ads. */
+   used (safe to tap). Never tap your own live ads.
+
+   Startup safety (build 2): the whole ad system (consent, tracking prompt, Google SDK, banner) now stays asleep
+   until the person's first tap in the app, then starts about 1.5 seconds later, so no ad SDK call is made while
+   the app is just launching. Set the ADMOB_DEFER variable to false to start the ads right after launch
+   (only the launch test workflow does that, on purpose, to try the ad SDKs at the worst moment). */
 (function () {
   var BANNER_ID = '__ADMOB_BANNER_ID__';
   var INTERSTITIAL_ID = '__ADMOB_INTERSTITIAL_ID__';
   var USE_TEST = '__ADMOB_USE_TEST__';
+  var DEFER = '__ADMOB_DEFER__';                                      // 'true' = wait for the first tap, 'false' = start after launch
   var TEST_BANNER = 'ca-app-pub-3940256099942544/2934735716';        // Google's demo banner (iOS)
   var TEST_INTERSTITIAL = 'ca-app-pub-3940256099942544/4411468910';  // Google's demo interstitial (iOS)
   var COOLDOWN_MS = 180 * 1000;                                       // at least 3 minutes between full-screen ads
@@ -33,14 +39,14 @@
 
   async function start() {
     var AdMob = cap.Plugins && cap.Plugins.AdMob;
-    if (!AdMob) return;
+    if (!AdMob) return;            // no ad plugin in this build (ADS_MODE=off): nothing to do
 
     var useTest = USE_TEST !== 'false' || BANNER_ID.indexOf('__') === 0;
     var bannerId = useTest ? TEST_BANNER : BANNER_ID;
     var interId = useTest ? TEST_INTERSTITIAL : (INTERSTITIAL_ID.indexOf('__') === 0 ? '' : INTERSTITIAL_ID);
 
     try {
-      // 1) Consent (Google UMP). It only shows a form where the law requires one (EEA, UK and similar).
+      // 1) Consent (Google UMP). It only shows a form where the law requires one (EEA, UK, some US states).
       var info = await AdMob.requestConsentInfo();
       if (info.isConsentFormAvailable && info.status === 'REQUIRED') info = await AdMob.showConsentForm();
       if (!info.canRequestAds) return;
@@ -88,7 +94,27 @@
     });
   }
 
-  // Wait until the app is active, so the iOS tracking prompt can actually appear.
-  function go() { setTimeout(start, 1200); }
-  if (document.readyState === 'complete') go(); else window.addEventListener('load', go);
+  // Run start() exactly once, and never let a failure inside it reach the app.
+  var launched = false;
+  function launchAds() {
+    if (launched) return;
+    launched = true;
+    setTimeout(function () {
+      try { start().catch(function (e) { console.warn('GridWave ads', e); }); }
+      catch (e) { console.warn('GridWave ads', e); }
+    }, 1500);
+  }
+
+  // Wait for the app to be fully loaded and active (so the iOS tracking prompt can appear), then either start the ads
+  // right away (DEFER = false) or wait for the person's first touch (DEFER = true, the normal setting).
+  function arm() {
+    if (DEFER === 'false') { launchAds(); return; }
+    var events = ['pointerdown', 'touchstart', 'mousedown', 'keydown'];
+    var onFirstTouch = function () {
+      events.forEach(function (name) { document.removeEventListener(name, onFirstTouch, true); });
+      launchAds();
+    };
+    events.forEach(function (name) { document.addEventListener(name, onFirstTouch, { capture: true, passive: true }); });
+  }
+  if (document.readyState === 'complete') arm(); else window.addEventListener('load', arm);
 })();
